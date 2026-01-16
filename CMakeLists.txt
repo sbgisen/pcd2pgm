@@ -1,5 +1,7 @@
-cmake_minimum_required(VERSION 3.8)
+cmake_minimum_required(VERSION 3.14)
 project(pcd2pgm)
+
+set(CMAKE_CXX_STANDARD 17)
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
@@ -10,6 +12,37 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(PCL REQUIRED)
+find_package(TBB REQUIRED)
+find_package(Eigen3 REQUIRED)
+
+# Fetch small_gicp for fast parallel downsampling
+include(FetchContent)
+FetchContent_Declare(
+  small_gicp
+  GIT_REPOSITORY https://github.com/koide3/small_gicp.git
+  GIT_TAG        master
+)
+FetchContent_MakeAvailable(small_gicp)
+
+# Fetch patchwork++ for fast ground segmentation
+FetchContent_Declare(
+  patchworkpp
+  GIT_REPOSITORY https://github.com/url-kaist/patchwork-plusplus.git
+  GIT_TAG        master
+)
+FetchContent_GetProperties(patchworkpp)
+if(NOT patchworkpp_POPULATED)
+  FetchContent_Populate(patchworkpp)
+endif()
+# patchwork++ include path
+set(PATCHWORKPP_INCLUDE_DIR ${patchworkpp_SOURCE_DIR}/cpp/patchworkpp/include)
+
+# Build patchworkpp source
+add_library(patchworkpp_lib STATIC
+  ${patchworkpp_SOURCE_DIR}/cpp/patchworkpp/src/patchworkpp.cpp
+)
+target_include_directories(patchworkpp_lib PUBLIC ${PATCHWORKPP_INCLUDE_DIR})
+target_link_libraries(patchworkpp_lib Eigen3::Eigen)
 
 add_library(pcd2pgm SHARED
   src/pcd2pgm.cpp
@@ -25,8 +58,8 @@ ament_target_dependencies(pcd2pgm
   rclcpp_components
 )
 
-target_include_directories(pcd2pgm PUBLIC ${PCL_INCLUDE_DIRS})
-target_link_libraries(pcd2pgm ${PCL_LIBRARIES})
+target_include_directories(pcd2pgm PUBLIC ${PCL_INCLUDE_DIRS} ${PATCHWORKPP_INCLUDE_DIR})
+target_link_libraries(pcd2pgm ${PCL_LIBRARIES} small_gicp TBB::tbb patchworkpp_lib)
 
 
 rclcpp_components_register_node(pcd2pgm

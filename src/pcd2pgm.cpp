@@ -2,16 +2,20 @@
 
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_types.h>
-#include <pcl/filters/voxel_grid.h>
-#include <pcl/segmentation/progressive_morphological_filter.h>
 #include <pcl/filters/extract_indices.h>
 #include <pcl/filters/statistical_outlier_removal.h>
 #include <pcl/search/kdtree.h>
+
+#include <small_gicp/pcl/pcl_point_traits.hpp>
+#include <small_gicp/util/downsampling_tbb.hpp>
+
+#include <patchwork/patchworkpp.h>
 
 #include <filesystem>
 #include <sstream>
 #include <fstream>
 #include <limits>
+#include <chrono>
 
 namespace pcd2pgm
 {
@@ -38,15 +42,9 @@ Pcd2Pgm::Pcd2Pgm(const rclcpp::NodeOptions & options) : Node("pcd2pgm", options)
     get_parameter("downsample_leaf_size", downsample_leaf_size_);
 
 
-    // PMF parameters
-    declare_parameter<int>("max_window_size", 20);
-    declare_parameter<double>("slope", 1.00);
-    declare_parameter<double>("initial_distance", 0.50);
-    declare_parameter<double>("max_distance", 3.00);
-    get_parameter("max_window_size", max_window_size_);
-    get_parameter("slope", slope_);
-    get_parameter("initial_distance", initial_distance_);
-    get_parameter("max_distance", max_distance_);
+    // Patchwork++ parameters
+    declare_parameter<double>("sensor_height", 1.7);
+    get_parameter("sensor_height", sensor_height_);
 
     // SOR parameters
     declare_parameter<int>("mean_k", 20);
@@ -73,6 +71,15 @@ Pcd2Pgm::Pcd2Pgm(const rclcpp::NodeOptions & options) : Node("pcd2pgm", options)
 
 void Pcd2Pgm::process()
 {
+    auto t_start = std::chrono::high_resolution_clock::now();
+    auto t_prev = t_start;
+    auto log_time = [&](const char* label) {
+        auto now = std::chrono::high_resolution_clock::now();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - t_prev).count();
+        RCLCPP_INFO(get_logger(), "[TIME] %s: %ld ms", label, ms);
+        t_prev = now;
+    };
+
     // Load PCD file
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>());
     if (pcl::io::loadPCDFile<pcl::PointXYZ>(pcd_path_, *cloud) != 0 || cloud->empty()) {
@@ -80,36 +87,56 @@ void Pcd2Pgm::process()
         return;
     }
     RCLCPP_INFO(get_logger(), "Loaded PCD: %zu points", cloud->size());
+    log_time("Load PCD");
 
 
-    // Downsample
-    pcl::VoxelGrid<pcl::PointXYZ> vg;
-    vg.setInputCloud(cloud);
-    vg.setLeafSize(downsample_leaf_size_, downsample_leaf_size_, downsample_leaf_size_);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_downsample(new pcl::PointCloud<pcl::PointXYZ>());
-    vg.filter(*cloud_downsample);
+    // Downsample (using small_gicp with TBB parallel processing)
+    auto cloud_downsample = small_gicp::voxelgrid_sampling_tbb(*cloud, downsample_leaf_size_);
     RCLCPP_INFO(get_logger(), "Downsample Point Cloud: %zu points", cloud_downsample->size());
-    
+    log_time("Downsample");
 
-    // Ground Segmentation (PMF)
-    pcl::PointIndicesPtr ground_idx(new pcl::PointIndices);
-    pcl::ProgressiveMorphologicalFilter<pcl::PointXYZ> pmf;
-    pmf.setInputCloud(cloud_downsample);
-    pmf.setMaxWindowSize(max_window_size_);
-    pmf.setSlope(slope_);
-    pmf.setInitialDistance(initial_distance_);
-    pmf.setMaxDistance(max_distance_);
-    pmf.extract(ground_idx->indices);
+
+    // Ground Segmentation (Patchwork++)
+    patchwork::Params patchwork_params;
+    patchwork_params.verbose = false;
+    patchwork_params.sensor_height = sensor_height_;
+    patchwork_params.max_range = 100.0;
+    patchwork_params.min_range = 1.0;
+    patchwork::PatchWorkpp patchworkpp(patchwork_params);
+
+    // Convert PCL to Eigen matrix
+    Eigen::MatrixXf cloud_eigen(cloud_downsample->size(), 4);
+    for (size_t i = 0; i < cloud_downsample->size(); ++i) {
+        cloud_eigen(i, 0) = cloud_downsample->points[i].x;
+        cloud_eigen(i, 1) = cloud_downsample->points[i].y;
+        cloud_eigen(i, 2) = cloud_downsample->points[i].z;
+        cloud_eigen(i, 3) = static_cast<float>(i);  // store index
+    }
+    patchworkpp.estimateGround(cloud_eigen);
+    log_time("Patchwork++");
+
+    // Get ground and nonground indices
+    Eigen::VectorXi ground_indices = patchworkpp.getGroundIndices();
+    Eigen::VectorXi nonground_indices = patchworkpp.getNongroundIndices();
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_ground(new pcl::PointCloud<pcl::PointXYZ>());
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_nonground(new pcl::PointCloud<pcl::PointXYZ>());
-    pcl::ExtractIndices<pcl::PointXYZ> ex;
-    ex.setInputCloud(cloud_downsample);
-    ex.setIndices(ground_idx);
-    ex.setNegative(false);
-    ex.filter(*cloud_ground);
-    ex.setNegative(true);
-    ex.filter(*cloud_nonground);
+    cloud_ground->reserve(ground_indices.size());
+    cloud_nonground->reserve(nonground_indices.size());
+
+    for (int i = 0; i < ground_indices.size(); ++i) {
+        int idx = ground_indices(i);
+        if (idx >= 0 && idx < static_cast<int>(cloud_downsample->size())) {
+            cloud_ground->push_back(cloud_downsample->points[idx]);
+        }
+    }
+    for (int i = 0; i < nonground_indices.size(); ++i) {
+        int idx = nonground_indices(i);
+        if (idx >= 0 && idx < static_cast<int>(cloud_downsample->size())) {
+            cloud_nonground->push_back(cloud_downsample->points[idx]);
+        }
+    }
+    log_time("ExtractIndices");
 
     // SOR
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_nonground_sor(new pcl::PointCloud<pcl::PointXYZ>());
@@ -120,8 +147,9 @@ void Pcd2Pgm::process()
     sor.setNegative(false);
     sor.filter(*cloud_nonground_sor);
     RCLCPP_INFO(get_logger(), "Ground: %zu, Non ground: %zu", cloud_ground->size(), cloud_nonground_sor->size());
+    log_time("SOR");
     if (cloud_ground->empty()) {
-        RCLCPP_ERROR(get_logger(), "No ground points detected. Adjust PMF params.");
+        RCLCPP_ERROR(get_logger(), "No ground points detected. Adjust Patchwork++ params.");
         return;
     }
 
@@ -129,6 +157,7 @@ void Pcd2Pgm::process()
     // Obstacle Cloud Extraction
     pcl::search::KdTree<pcl::PointXYZ>::Ptr kdtree(new pcl::search::KdTree<pcl::PointXYZ>());
     kdtree->setInputCloud(cloud_ground);
+    log_time("KdTree build");
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_obstacles(new pcl::PointCloud<pcl::PointXYZ>());
     cloud_obstacles->reserve(cloud_nonground_sor->size());
@@ -150,6 +179,7 @@ void Pcd2Pgm::process()
       if (dz >= h_min_ && dz <= h_max_) cloud_obstacles->push_back(p);
     }
     RCLCPP_INFO(get_logger(), "Obstacle: %zu", cloud_obstacles->size());
+    log_time("Obstacle extraction (KNN loop)");
 
 
     // Convert Obstacle Cloud to PGM and create yaml

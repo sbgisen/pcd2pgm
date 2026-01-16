@@ -30,11 +30,8 @@ class Pcd2Pgm : public rclcpp::Node
         double h_max_{2.00};
         float downsample_leaf_size_{0.10};
 
-        // PMF parameters
-        int max_window_size_{20};
-        double slope_{1.00};
-        double initial_distance_{0.50};
-        double max_distance_{3.00};
+        // Patchwork++ parameters
+        double sensor_height_{1.7};
 
         // SOR parameters
         int mean_k_{20};
